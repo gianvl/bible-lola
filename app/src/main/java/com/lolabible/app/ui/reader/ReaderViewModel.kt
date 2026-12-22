@@ -36,8 +36,11 @@ data class ReaderUiState(
     val translation: Translation,
     val textSize: Float,
     val verses: List<String>,
-    val isSpeaking: Boolean,
+    val speech: Speaker.Status,
+    /** Index of the verse being read aloud (or paused on); null when idle or on the heading. */
+    val spokenVerse: Int?,
 ) {
+    val isReadAloudActive: Boolean get() = speech != Speaker.Status.Idle
     val title: String get() = "${Books.get(ref.book).name(translation)} ${ref.chapter}"
     val hasPrevious: Boolean get() = ref.previous() != null
     val hasNext: Boolean get() = ref.next() != null
@@ -69,8 +72,17 @@ class ReaderViewModel(
     private val content = passage.mapLatest { (r, t) -> Triple(r, t, bibleRepository.verses(t, r)) }
 
     val uiState: StateFlow<ReaderUiState?> =
-        combine(content, settings, speaker.isSpeaking) { (r, t, verses), s, speaking ->
-            ReaderUiState(ref = r, translation = t, textSize = s.textSize, verses = verses, isSpeaking = speaking)
+        combine(content, settings, speaker.playback) { (r, t, verses), s, playback ->
+            ReaderUiState(
+                ref = r,
+                translation = t,
+                textSize = s.textSize,
+                verses = verses,
+                speech = playback.status,
+                // Line 0 is the spoken heading; verses follow it.
+                spokenVerse = (playback.line - HEADING_LINES)
+                    .takeIf { playback.status != Speaker.Status.Idle && it in verses.indices },
+            )
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), initialValue = null)
 
     val speechEvents: SharedFlow<Speaker.Event> = speaker.events
@@ -95,15 +107,33 @@ class ReaderViewModel(
 
     fun makeTextLarger() = changeTextSize(TextSize.STEP)
 
+    /** Starts reading the chapter from the top, or stops if it is being read (or is paused). */
     fun toggleReadAloud() {
         val state = uiState.value ?: return
-        if (state.isSpeaking) {
-            speaker.stop()
-            return
+        if (state.isReadAloudActive) speaker.stop() else readFrom(line = 0, state)
+    }
+
+    fun pauseOrResumeReadAloud() {
+        when (speaker.playback.value.status) {
+            Speaker.Status.Speaking -> speaker.pause()
+            Speaker.Status.Paused -> speaker.resume()
+            Speaker.Status.Idle -> Unit
         }
+    }
+
+    /**
+     * Reads on from the verse Lola tapped. Only while read-aloud is already on (or paused), so a
+     * stray touch on the page never starts the voice by surprise.
+     */
+    fun readFromVerse(index: Int) {
+        val state = uiState.value ?: return
+        if (state.isReadAloudActive && index in state.verses.indices) readFrom(line = index + HEADING_LINES, state)
+    }
+
+    private fun readFrom(line: Int, state: ReaderUiState) {
         val heading = "${Books.get(state.ref.book).name(state.translation)}, " +
             "${state.translation.labels.chapter} ${state.ref.chapter}."
-        speaker.speak(listOf(heading) + state.verses, state.translation.speechLocales)
+        speaker.speak(listOf(heading) + state.verses, state.translation.speechLocales, startAt = line)
     }
 
     private fun goTo(ref: ChapterRef) {
@@ -120,6 +150,9 @@ class ReaderViewModel(
 
     companion object {
         private const val KEY_POSITION = "position"
+
+        /** Lines spoken before verse 1 (the book and chapter heading). */
+        private const val HEADING_LINES = 1
 
         private fun encode(ref: ChapterRef): Int = ref.book * 1000 + ref.chapter
         private fun decode(value: Int): ChapterRef = ChapterRef(value / 1000, value % 1000)

@@ -1,7 +1,10 @@
 package com.lolabible.app.ui.reader
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,17 +18,21 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.TextDecrease
 import androidx.compose.material.icons.filled.TextIncrease
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconToggleButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -45,11 +52,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.tooling.preview.Preview
@@ -89,6 +99,8 @@ fun ReaderScreen(viewModel: ReaderViewModel, onBack: () -> Unit) {
         onSmallerText = viewModel::makeTextSmaller,
         onLargerText = viewModel::makeTextLarger,
         onToggleReadAloud = viewModel::toggleReadAloud,
+        onPauseOrResume = viewModel::pauseOrResumeReadAloud,
+        onVerseTapped = viewModel::readFromVerse,
     )
 }
 
@@ -103,6 +115,8 @@ private fun ReaderContent(
     onSmallerText: () -> Unit,
     onLargerText: () -> Unit,
     onToggleReadAloud: () -> Unit,
+    onPauseOrResume: () -> Unit,
+    onVerseTapped: (Int) -> Unit,
 ) {
     val labels = state.translation.labels
     Scaffold(
@@ -121,10 +135,13 @@ private fun ReaderContent(
                     IconButton(onClick = onLargerText, enabled = state.canGrowText) {
                         Icon(Icons.Filled.TextIncrease, contentDescription = labels.largerText)
                     }
-                    FilledTonalIconToggleButton(checked = state.isSpeaking, onCheckedChange = { onToggleReadAloud() }) {
+                    FilledTonalIconToggleButton(
+                        checked = state.isReadAloudActive,
+                        onCheckedChange = { onToggleReadAloud() },
+                    ) {
                         Icon(
-                            if (state.isSpeaking) Icons.Filled.Stop else Icons.AutoMirrored.Filled.VolumeUp,
-                            contentDescription = if (state.isSpeaking) labels.stopReading else labels.readAloud,
+                            if (state.isReadAloudActive) Icons.Filled.Stop else Icons.AutoMirrored.Filled.VolumeUp,
+                            contentDescription = if (state.isReadAloudActive) labels.stopReading else labels.readAloud,
                         )
                     }
                     Spacer(Modifier.width(8.dp))
@@ -132,14 +149,29 @@ private fun ReaderContent(
             )
         },
         bottomBar = {
-            ChapterNavigation(
-                previousLabel = labels.previous,
-                nextLabel = labels.next,
-                hasPrevious = state.hasPrevious,
-                hasNext = state.hasNext,
-                onPrevious = onPrevious,
-                onNext = onNext,
-            )
+            Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp) {
+                Column(Modifier.navigationBarsPadding()) {
+                    if (state.isReadAloudActive) {
+                        ReadAloudControls(
+                            isPaused = state.speech == Speaker.Status.Paused,
+                            pauseLabel = labels.pauseReading,
+                            resumeLabel = labels.resumeReading,
+                            stopLabel = labels.stop,
+                            hint = labels.tapVerseHint,
+                            onPauseOrResume = onPauseOrResume,
+                            onStop = onToggleReadAloud,
+                        )
+                    }
+                    ChapterNavigation(
+                        previousLabel = labels.previous,
+                        nextLabel = labels.next,
+                        hasPrevious = state.hasPrevious,
+                        hasNext = state.hasNext,
+                        onPrevious = onPrevious,
+                        onNext = onNext,
+                    )
+                }
+            }
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
     ) { padding ->
@@ -148,6 +180,9 @@ private fun ReaderContent(
             VerseList(
                 verses = state.verses,
                 textSize = state.textSize,
+                spokenVerse = state.spokenVerse,
+                // Verses can only be tapped while read-aloud is on, to pick where it reads from.
+                onVerseTapped = onVerseTapped.takeIf { state.isReadAloudActive },
                 contentPadding = padding,
             )
         }
@@ -155,8 +190,27 @@ private fun ReaderContent(
 }
 
 @Composable
-private fun VerseList(verses: List<String>, textSize: Float, contentPadding: PaddingValues) {
+private fun VerseList(
+    verses: List<String>,
+    textSize: Float,
+    spokenVerse: Int?,
+    onVerseTapped: ((Int) -> Unit)?,
+    contentPadding: PaddingValues,
+) {
     val listState = rememberLazyListState()
+
+    // Follow the voice: bring the verse being read into view when it is off screen or cut off.
+    LaunchedEffect(spokenVerse) {
+        val index = spokenVerse ?: return@LaunchedEffect
+        val layout = listState.layoutInfo
+        val item = layout.visibleItemsInfo.firstOrNull { it.index == index }
+        val fullyVisible = item != null &&
+            item.offset >= 0 &&
+            item.offset + item.size <= layout.viewportEndOffset - layout.afterContentPadding
+        if (!fullyVisible) listState.animateScrollToItem(index)
+    }
+
+    val spokenBackground = MaterialTheme.colorScheme.primaryContainer
     val verseStyle = TextStyle(
         fontFamily = FontFamily.Serif,
         fontSize = textSize.sp,
@@ -173,21 +227,77 @@ private fun VerseList(verses: List<String>, textSize: Float, contentPadding: Pad
         state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(
-            start = 20.dp,
-            end = 20.dp,
+            start = 12.dp,
+            end = 12.dp,
             top = contentPadding.calculateTopPadding() + 12.dp,
             bottom = contentPadding.calculateBottomPadding() + 24.dp,
         ),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         itemsIndexed(verses) { index, verse ->
+            val isSpoken = index == spokenVerse
             Text(
                 text = buildAnnotatedString {
                     withStyle(numberStyle) { append("${index + 1}  ") }
                     append(verse)
                 },
-                style = verseStyle,
+                style = if (isSpoken) verseStyle.copy(color = MaterialTheme.colorScheme.onPrimaryContainer) else verseStyle,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (isSpoken) spokenBackground else Color.Transparent)
+                    .then(if (onVerseTapped != null) Modifier.clickable { onVerseTapped(index) } else Modifier)
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
             )
+        }
+    }
+}
+
+/** Shown while a chapter is being read aloud: pause or continue, stop, and a hint about tapping verses. */
+@Composable
+private fun ReadAloudControls(
+    isPaused: Boolean,
+    pauseLabel: String,
+    resumeLabel: String,
+    stopLabel: String,
+    hint: String,
+    onPauseOrResume: () -> Unit,
+    onStop: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, top = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = hint,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            FilledTonalButton(
+                onClick = onPauseOrResume,
+                modifier = Modifier.weight(1f).heightIn(min = 60.dp),
+            ) {
+                Icon(
+                    if (isPaused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
+                    contentDescription = null,
+                    modifier = Modifier.size(28.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(if (isPaused) resumeLabel else pauseLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            OutlinedButton(
+                onClick = onStop,
+                modifier = Modifier.weight(1f).heightIn(min = 60.dp),
+            ) {
+                Icon(Icons.Filled.Stop, contentDescription = null, modifier = Modifier.size(28.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(stopLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
         }
     }
 }
@@ -201,30 +311,27 @@ private fun ChapterNavigation(
     onPrevious: () -> Unit,
     onNext: () -> Unit,
 ) {
-    Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        OutlinedButton(
+            onClick = onPrevious,
+            enabled = hasPrevious,
+            modifier = Modifier.weight(1f).heightIn(min = 60.dp),
         ) {
-            OutlinedButton(
-                onClick = onPrevious,
-                enabled = hasPrevious,
-                modifier = Modifier.weight(1f).heightIn(min = 60.dp),
-            ) {
-                Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = null, modifier = Modifier.size(28.dp))
-                Text(previousLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            Button(
-                onClick = onNext,
-                enabled = hasNext,
-                modifier = Modifier.weight(1f).heightIn(min = 60.dp),
-            ) {
-                Text(nextLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, modifier = Modifier.size(28.dp))
-            }
+            Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = null, modifier = Modifier.size(28.dp))
+            Text(previousLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Button(
+            onClick = onNext,
+            enabled = hasNext,
+            modifier = Modifier.weight(1f).heightIn(min = 60.dp),
+        ) {
+            Text(nextLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, modifier = Modifier.size(28.dp))
         }
     }
 }
@@ -242,10 +349,12 @@ private fun ReaderPreview() {
                     "The LORD is my shepherd; I shall not want.",
                     "He maketh me to lie down in green pastures: he leadeth me beside the still waters.",
                 ),
-                isSpeaking = false,
+                speech = Speaker.Status.Speaking,
+                spokenVerse = 1,
             ),
             snackbarHostState = remember { SnackbarHostState() },
             onBack = {}, onPrevious = {}, onNext = {}, onSmallerText = {}, onLargerText = {}, onToggleReadAloud = {},
+            onPauseOrResume = {}, onVerseTapped = {},
         )
     }
 }
