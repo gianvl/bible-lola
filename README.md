@@ -6,7 +6,7 @@ A simple, ad-free Android Bible made for my grandmother. It does one thing: lets
 - **English (King James Version)** or **Tagalog (Ang Dating Biblia, 1905)**, switched with one toggle; the menus follow the chosen language
 - Large, adjustable text (A− / A+), remembered between visits
 - Opens straight to the chapter you were last reading
-- **Read aloud** with the phone's built-in voice
+- **Read aloud** with the phone's built-in voice: pause and continue, or tap a verse to read from there
 - Follows the phone's dark mode
 - Works completely offline: no internet permission, no ads, no tracking ([privacy policy](PRIVACY.md))
 
